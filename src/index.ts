@@ -1,7 +1,7 @@
 // Public API. Everything not listed here is internal and free to change.
 
 // Builder
-export { RequestBuilder, yajlib } from "./builder";
+export { yajlib, type YajlibBuilder } from "./builder";
 
 // Errors: classes for `instanceof`, plus a guard that narrows to the union.
 export {
@@ -10,8 +10,8 @@ export {
   YajlibRuntimeError,
   YajlibServerError,
   isYajlibError,
+  type AnyYajlibError,
 } from "./errors";
-export type { AnyYajlibError } from "./errors";
 
 // Types users need to annotate configs, write parsers or derive response types.
 export type { InferResponse, RequestConfig } from "./core";

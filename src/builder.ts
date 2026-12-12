@@ -23,10 +23,10 @@ import { runParser } from "./parser";
 export function yajlib<
   const TConfig extends RequestConfig & InferredConfigs<TConfig>,
 >(config: TConfig) {
-  return new RequestBuilder(config);
+  return new YajlibBuilder(config);
 }
 
-export class RequestBuilder<const TConfig extends RequestConfig> {
+export class YajlibBuilder<const TConfig extends RequestConfig> {
   constructor(private _config: TConfig) {}
 
   get config() {
@@ -37,7 +37,7 @@ export class RequestBuilder<const TConfig extends RequestConfig> {
     const TNewConfig extends RequestConfig &
       InferredConfigs<TConfig, TNewConfig>,
   >(config: TNewConfig) {
-    return new RequestBuilder(mergeConfigs(this.config, config));
+    return new YajlibBuilder(mergeConfigs(this.config, config));
   }
 
   async send<const TNewConfig extends RequestConfig>(

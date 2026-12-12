@@ -65,11 +65,61 @@ describe("route params", () => {
     expect(net.last().url).toBe(`${BASE}/u/7/p/9`);
   });
 
-  it("leaves a placeholder in place when its param is empty", async () => {
-    await (yajlib({ baseUrl: BASE, pathname: "/u/{id}" }) as any).send({
-      params: { id: null },
+  // DECISION 6: undefined/null/"" (and functions returning them) count as missing,
+  // judged after merging every layer. Throws at send time, never calls fetch.
+  it.each([
+    ["null", null],
+    ["undefined", undefined],
+    ["empty string", ""],
+    ["function returning null", () => null],
+  ])(
+    "throws a runtime error naming a missing required param (%s)",
+    async (_, id) => {
+      const api: any = yajlib({ baseUrl: BASE, pathname: "/u/{id}" });
+      const error = await thrown<YajlibRuntimeError>(
+        api.send({ params: { id } }),
+      );
+      expect(error).toBeInstanceOf(YajlibRuntimeError);
+      expect(error.message).toContain('Missing required param "id"');
+      expect(net.calls).toHaveLength(0);
+    },
+  );
+
+  it("judges a missing param after all layers are merged", async () => {
+    const api: any = yajlib({
+      baseUrl: BASE,
+      pathname: "/u/{id}",
+      params: { id: 1 },
     });
-    expect(decodeURIComponent(net.last().url)).toBe(`${BASE}/u/{id}`);
+    // an empty child value never overrides the inherited one...
+    await api.send({ params: { id: null } });
+    expect(net.last().url).toBe(`${BASE}/u/1`);
+    // ...but a function returning an empty value clears it (decision 8).
+    const error = await thrown<YajlibRuntimeError>(
+      api.send({ params: { id: () => null } }),
+    );
+    expect(error.message).toContain('Missing required param "id"');
+  });
+
+  // DECISION 5: `{id?}` is optional anywhere in the path; its segment collapses with its slash.
+  it.each([
+    ["middle, omitted", "/users/{id?}/posts", {}, "/users/posts"],
+    ["middle, given", "/users/{id?}/posts", { id: 5 }, "/users/5/posts"],
+    ["trailing, omitted", "/users/{id?}", {}, "/users"],
+    ["trailing, given", "/users/{id?}", { id: 5 }, "/users/5"],
+    ["leading, omitted", "/{org?}/users", {}, "/users"],
+    ["empty string counts as omitted", "/users/{id?}", { id: "" }, "/users"],
+    ["null counts as omitted", "/users/{id?}", { id: null }, "/users"],
+  ])("optional param: %s", async (_, pathname, params, expected) => {
+    await (yajlib({ baseUrl: BASE, pathname }) as any).send({ params });
+    expect(net.last().url).toBe(`${BASE}${expected}`);
+  });
+
+  it("optional params work through every layer", async () => {
+    await (yajlib({ baseUrl: BASE, pathname: "/a/{a?}/b/{b?}" }) as any)
+      .extend({ params: { a: 1 } })
+      .send();
+    expect(net.last().url).toBe(`${BASE}/a/1/b`);
   });
 
   it("fills params from base config, extend and send, each layer adding keys", async () => {
@@ -97,6 +147,106 @@ describe("route params", () => {
       params: { a: 1 },
     });
     expect(net.last().url).toBe(`${BASE}/x/1`);
+  });
+});
+
+// DECISION 12: the pathname is never decoded. Placeholders in `pathname` are
+// substituted as written, substituted values are encoded exactly once, and
+// literal escapes anywhere else survive untouched.
+describe("pathname encoding", () => {
+  it("keeps a literal %2F in the base path", async () => {
+    await yajlib({ baseUrl: `${BASE}/files%2Fold`, pathname: "/{id}" }).send({
+      params: { id: 1 },
+    });
+    expect(net.last().url).toBe(`${BASE}/files%2Fold/1`);
+  });
+
+  it("does not throw on a stray % in the base path", async () => {
+    await yajlib({ baseUrl: `${BASE}/100%`, pathname: "/{id}" }).send({
+      params: { id: 1 },
+    });
+    expect(net.last().url).toBe(`${BASE}/100%/1`);
+  });
+
+  it("keeps literal escapes written in the pathname itself", async () => {
+    await yajlib({ baseUrl: BASE, pathname: "/a%2Fb/{id}" }).send({
+      params: { id: 1 },
+    });
+    expect(net.last().url).toBe(`${BASE}/a%2Fb/1`);
+  });
+
+  it("encodes a substituted value exactly once", async () => {
+    await yajlib({ baseUrl: BASE, pathname: "/u/{id}" }).send({
+      params: { id: "a%2Fb" },
+    });
+    expect(net.last().url).toBe(`${BASE}/u/a%252Fb`);
+  });
+
+  it("never re-scans a substituted value for placeholders", async () => {
+    await (yajlib({ baseUrl: BASE, pathname: "/u/{id}" }) as any).send({
+      params: { id: "{other}", other: 5 },
+    });
+    expect(net.last().url).toBe(`${BASE}/u/%7Bother%7D`);
+  });
+
+  // DECISION 13: params are resolved on the `pathname` config only, before it is
+  // concatenated with the base URL, so the base path is always taken literally.
+  it("never substitutes placeholders found in the baseUrl path", async () => {
+    await (yajlib({ baseUrl: `${BASE}/{tenant}`, pathname: "/u" }) as any).send(
+      { params: { tenant: 1 } },
+    );
+    expect(net.last().url).toBe(`${BASE}/%7Btenant%7D/u`);
+  });
+
+  it("does not demand params for placeholders in the baseUrl path", async () => {
+    await yajlib({ baseUrl: `${BASE}/{tenant}`, pathname: "/u" }).send();
+    expect(net.last().url).toBe(`${BASE}/%7Btenant%7D/u`);
+  });
+
+  it("keeps literal escapes next to a collapsed optional param", async () => {
+    await (yajlib({ baseUrl: BASE, pathname: "/a%2Fb/{id?}/c" }) as any).send({
+      params: {},
+    });
+    expect(net.last().url).toBe(`${BASE}/a%2Fb/c`);
+  });
+});
+
+describe("clearing inherited values (decision 8)", () => {
+  it("a function returning an empty value clears an inherited header", async () => {
+    await yajlib({ baseUrl: BASE, headers: { A: "1", B: "1" } }).send({
+      headers: { A: () => null },
+    });
+    expect([net.last().headers.has("A"), net.last().headers.get("B")]).toEqual([
+      false,
+      "1",
+    ]);
+  });
+
+  it("a function returning an empty value clears an inherited search key", async () => {
+    await yajlib({ baseUrl: BASE, search: { a: 1, b: 2 } }).send({
+      search: { a: () => undefined },
+    });
+    expect(new URL(net.last().url).searchParams.toString()).toBe("b=2");
+  });
+
+  it("a plain empty value does not clear (headers and search)", async () => {
+    await yajlib({ baseUrl: BASE, headers: { A: "1" }, search: { a: 1 } }).send(
+      { headers: { A: "" }, search: { a: null as any } },
+    );
+    expect(net.last().headers.get("A")).toBe("1");
+    expect(new URL(net.last().url).searchParams.toString()).toBe("a=1");
+  });
+
+  it("data, method and baseUrl cannot be cleared by an empty child value", async () => {
+    const api = yajlib({
+      baseUrl: BASE,
+      method: "POST",
+      data: { keep: true },
+    });
+    await api.send({ data: undefined, method: undefined, baseUrl: "" });
+    expect(net.last().method).toBe("POST");
+    expect(net.last().url).toBe(`${BASE}/`);
+    expect(net.last().body).toBe('{"keep":true}');
   });
 });
 
@@ -228,17 +378,70 @@ describe("headers", () => {
   });
 });
 
+// Tests tagged DECISION n encode a decided behavior that is not implemented yet.
+// They are expected to FAIL (red) until that decision is implemented.
+// DECISION 1: send() does no header manipulation. It never sets or deletes
+// Content-Type; a user-set header always wins. Middleware will own this later.
 describe("request body", () => {
-  it("sends JSON for objects and sets Content-Type", async () => {
+  it("JSON-stringifies plain objects", async () => {
     await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: { a: 1 } });
     expect(net.last().body).toBe('{"a":1}');
-    expect(net.last().headers.get("Content-Type")).toBe("application/json");
   });
 
-  it("sends text/plain for strings", async () => {
+  it("does not set Content-Type for JSON bodies", async () => {
+    await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: { a: 1 } });
+    expect(net.last().headers.has("Content-Type")).toBe(false);
+  });
+
+  it("passes strings through untouched", async () => {
     await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: "hi" });
     expect(net.last().body).toBe("hi");
-    expect(net.last().headers.get("Content-Type")).toBe("text/plain");
+  });
+
+  it("does not set Content-Type for strings", async () => {
+    await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: "hi" });
+    expect(net.last().headers.has("Content-Type")).toBe(false);
+  });
+
+  it("JSON-stringifies arrays", async () => {
+    await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: [1, 2] });
+    expect(net.last().body).toBe("[1,2]");
+  });
+
+  it.each([
+    ["number", 5, "5"],
+    ["zero", 0, "0"],
+    ["true", true, "true"],
+    ["false", false, "false"],
+  ])("JSON-stringifies %s", async (_, data, expected) => {
+    await (yajlib({ baseUrl: BASE, method: "POST" }) as any).send({ data });
+    expect(net.last().body).toBe(expected);
+  });
+
+  it.each([
+    ["undefined", undefined],
+    ["null", null],
+  ])("sends no body for %s", async (_, data) => {
+    await (yajlib({ baseUrl: BASE, method: "POST" }) as any).send({ data });
+    expect(net.last().body).toBeUndefined();
+  });
+
+  it("passes FormData through untouched", async () => {
+    const fd = new FormData();
+    await yajlib({ baseUrl: BASE, method: "POST" }).send({ data: fd });
+    expect(net.last().body).toBe(fd);
+  });
+
+  it.each([
+    ["URLSearchParams", () => new URLSearchParams({ a: "1" })],
+    ["Blob", () => new Blob(["x"])],
+    ["ArrayBuffer", () => new ArrayBuffer(2)],
+    ["Uint8Array", () => new Uint8Array([1, 2])],
+    ["ReadableStream", () => new ReadableStream()],
+  ])("passes %s through untouched", async (_, make) => {
+    const data = make();
+    await (yajlib({ baseUrl: BASE, method: "POST" }) as any).send({ data });
+    expect(net.last().body).toBe(data);
   });
 
   it("respects an explicit Content-Type", async () => {
@@ -254,7 +457,7 @@ describe("request body", () => {
     );
   });
 
-  it("passes FormData through and drops Content-Type so the boundary is generated", async () => {
+  it("keeps a user-set Content-Type on FormData (the library never deletes it)", async () => {
     const fd = new FormData();
     fd.set("a", "1");
     await yajlib({
@@ -263,7 +466,7 @@ describe("request body", () => {
       headers: { "Content-Type": "x/y" },
     }).send({ data: fd });
     expect(net.last().body).toBe(fd);
-    expect(net.last().headers.has("Content-Type")).toBe(false);
+    expect(net.last().headers.get("Content-Type")).toBe("x/y");
   });
 
   it("uses data from config, and lets send() replace it", async () => {
@@ -294,7 +497,6 @@ describe("request body", () => {
       parseRequest: (s: string) => `<doc>${s}</doc>`,
     }).send({ data: "x" });
     expect(net.last().body).toBe("<doc>x</doc>");
-    expect(net.last().headers.get("Content-Type")).toBe("text/plain");
   });
 
   it("throws a request PARSE_ERROR and never calls fetch", async () => {
@@ -438,6 +640,55 @@ describe("failures", () => {
     expect(error.parseError?.issues.length).toBeGreaterThan(0);
   });
 
+  // DECISION 11: parseError always runs when configured. It receives the parsed JSON
+  // when the body is JSON and the raw text otherwise. `parseError` on the thrown error
+  // is set exactly when a parser is configured and the body did not match.
+  it("reports parseError when a non-JSON body does not match", async () => {
+    net.respondWith(() => text("<html>Bad Gateway</html>", 502));
+    const error = await thrown<YajlibServerError>(
+      yajlib({
+        baseUrl: BASE,
+        parseError: z.object({ code: z.string() }),
+      }).send(),
+    );
+    expect(error.status).toBe(502);
+    expect(error.error).toBe("<html>Bad Gateway</html>");
+    expect(error.parseError?.issues.length).toBeGreaterThan(0);
+  });
+
+  it("hands a non-JSON body to parseError as raw text, so a string schema can accept it", async () => {
+    net.respondWith(() => text("Bad Gateway", 502));
+    const error = await thrown<YajlibServerError>(
+      yajlib({
+        baseUrl: BASE,
+        parseError: z.string().transform((t) => t.toUpperCase()),
+      }).send(),
+    );
+    expect(error.error).toBe("BAD GATEWAY");
+    expect(error.parseError).toBeUndefined();
+  });
+
+  it("treats an empty error body like any other non-JSON body", async () => {
+    net.respondWith(() => text("", 500));
+    const error = await thrown<YajlibServerError>(
+      yajlib({
+        baseUrl: BASE,
+        parseError: z.object({ code: z.string() }),
+      }).send(),
+    );
+    expect(error.error).toBe("");
+    expect(error.parseError?.issues.length).toBeGreaterThan(0);
+  });
+
+  it("leaves parseError unset for a non-JSON body when no parser is configured", async () => {
+    net.respondWith(() => text("Bad Gateway", 502));
+    const error = await thrown<YajlibServerError>(
+      yajlib({ baseUrl: BASE }).send(),
+    );
+    expect(error.error).toBe("Bad Gateway");
+    expect(error.parseError).toBeUndefined();
+  });
+
   it("does not throw for non-2xx when silent, and still parses the body", async () => {
     net.respondWith(() => json({ n: 1 }, 500));
     expect(await yajlib({ baseUrl: BASE, silent: true }).send()).toEqual({
@@ -478,6 +729,40 @@ describe("failures", () => {
     expect(error.cause).toBe(boom);
     expect(error.error.issues).toEqual([{ message: "boom" }]);
   });
+});
+
+// DECISION 2: the whole body of send() sits in the try, so every non-Yajlib
+// throw becomes YajlibRuntimeError with the cause preserved.
+describe("errors thrown before the request", () => {
+  it("wraps a bad baseUrl", async () => {
+    const error = await thrown<YajlibRuntimeError>(
+      yajlib({ baseUrl: "not a url" }).send(),
+    );
+    expect(error).toBeInstanceOf(YajlibRuntimeError);
+    expect(error.cause).toBeInstanceOf(TypeError);
+    expect(net.calls).toHaveLength(0);
+  });
+
+  it.each(["header", "search", "param"] as const)(
+    "wraps a throwing %s function",
+    async (kind) => {
+      const boom = new Error("boom");
+      const fail = () => {
+        throw boom;
+      };
+      const api: any = yajlib({
+        baseUrl: BASE,
+        pathname: "/u/{id}",
+        params: { id: kind === "param" ? fail : 1 },
+        headers: kind === "header" ? { A: fail } : {},
+        search: kind === "search" ? { a: fail } : {},
+      });
+      const error = await thrown<YajlibRuntimeError>(api.send());
+      expect(error).toBeInstanceOf(YajlibRuntimeError);
+      expect(error.cause).toBe(boom);
+      expect(net.calls).toHaveLength(0);
+    },
+  );
 });
 
 describe("builder composition", () => {
@@ -526,45 +811,33 @@ describe("builder composition", () => {
   });
 });
 
-/**
- * KNOWN ISSUES
- * These describe the behaviour we want but the library does not have yet.
- * `it.fails` keeps the suite green while the bug exists and turns RED the moment
- * it is fixed, which is your cue to change `it.fails` into `it`.
- */
-describe("known issues", () => {
-  it.fails(
-    "runs a request parser on omitted data so defaults apply",
-    async () => {
-      await yajlib({
-        baseUrl: BASE,
-        method: "POST",
-        parseRequest: z.object({ n: z.number() }).default({ n: 9 }),
-      }).send();
-      expect(net.last().body).toBe('{"n":9}');
-    },
-  );
+/** Request-parser edge cases (formerly known issues, fixed). */
+describe("request parser edge cases", () => {
+  it("runs a request parser on omitted data so defaults apply", async () => {
+    await yajlib({
+      baseUrl: BASE,
+      method: "POST",
+      parseRequest: z.object({ n: z.number() }).default({ n: 9 }),
+    }).send();
+    expect(net.last().body).toBe('{"n":9}');
+  });
 
-  it.fails("parses falsy-but-valid data such as 0", async () => {
+  it("parses falsy-but-valid data such as 0", async () => {
     await yajlib({
       baseUrl: BASE,
       method: "POST",
       parseRequest: z.number().transform((n) => n + 1),
     }).send({ data: 0 });
-    expect(net.last().body).toBe(1);
+    // serialisation of numbers is decision 1's business; here we only check the parser ran
+    expect(Number(net.last().body)).toBe(1);
   });
 
-  it.fails(
-    "reports a missing body as a request PARSE_ERROR when the parser requires one",
-    async () => {
-      const api: any = yajlib({
-        baseUrl: BASE,
-        method: "POST",
-        parseRequest: z.object({ n: z.number() }),
-      });
-      expect((await thrown<YajlibParseError>(api.send())).target).toBe(
-        "request",
-      );
-    },
-  );
+  it("reports a missing body as a request PARSE_ERROR when the parser requires one", async () => {
+    const api: any = yajlib({
+      baseUrl: BASE,
+      method: "POST",
+      parseRequest: z.object({ n: z.number() }),
+    });
+    expect((await thrown<YajlibParseError>(api.send())).target).toBe("request");
+  });
 });

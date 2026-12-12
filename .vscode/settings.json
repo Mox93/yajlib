@@ -4,5 +4,6 @@
   "editor.codeActionsOnSave": {
     "source.organizeImports": "explicit"
   },
-  "cSpell.words": ["yajlib"]
+  "cSpell.words": ["yajlib"],
+  "js/ts.tsdk.path": "node_modules/typescript"
 }
